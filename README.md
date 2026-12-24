@@ -153,7 +153,7 @@ GOOGLE_CLIENT_IDS=your-web-client-id.apps.googleusercontent.com,your-dev-client-
 
 백엔드 05번 패치는 값을 비워 두면 경고를 남기고 발급 대상 검증을 생략합니다. 운영 및 기존 개발 환경에서 사용하는 클라이언트 ID를 확인한 뒤 설정하고 FastAPI를 재시작합니다. 일반 HTTP 인증, 위치 인증, 파티 인증에서 허용된 클라이언트의 로그인과 다른 클라이언트 토큰의 401 응답을 확인합니다.
 
-DB 구조는 [백엔드의 platform_db.sql](https://github.com/eft-library/eft-library-back/blob/main/platform_db.sql)을 기준으로 준비합니다. 접근 기록에는 `user_footprint`, 알림에는 `user_notifications`와 수신자 조회용 `user_follows`, `community_posts`, `community_comments`, `user_info`가 필요합니다. 이 저장소는 테이블을 자동 생성하지 않습니다.
+DB 구조는 [백엔드의 platform_db.sql](https://github.com/eft-library/eft-library-back/blob/main/platform_db.sql)을 기준으로 준비합니다. 접근 기록에는 `user_footprint`, 알림에는 `user_notifications`와 수신자 조회용 `user_follows`, `community_posts`, `community_comments`, `user_info`가 필요합니다. 중복 방지 및 재처리를 위해 아래 마이그레이션도 적용해야 합니다. 이 저장소는 테이블을 자동 생성하지 않습니다.
 
 Kafka broker와 두 topic, PostgreSQL, 알림용 Redis를 준비한 뒤 프로젝트 루트에서 각각 별도 터미널로 실행합니다.
 
@@ -167,7 +167,7 @@ python main_notification_consumer.py
 
 두 프로세스는 시작 시 PostgreSQL 연결을 생성합니다. 시작에 실패하면 DB 접속 설정과 스키마부터 확인합니다. `earliest` 설정도 이미 커밋된 오프셋을 처음으로 되돌리지는 않습니다.
 
-기존 Python 의존성을 설치한 환경에서 아래 명령으로 알림 전달과 DB 연결 복구 회귀 테스트를 실행할 수 있습니다. 테스트는 실제 DB, Redis, Kafka 연결을 열지 않습니다.
+기존 Python 의존성을 설치한 환경에서 아래 명령으로 알림 전달, 오프셋 커밋 및 DB 복구 회귀 테스트를 실행할 수 있습니다. `pgserver`, `redislite`가 설치되어 있으면 임시 PostgreSQL·Redis 통합 테스트도 실행합니다. 운영 DB, Redis, Kafka에는 연결하지 않습니다.
 
 ```bash
 python -m unittest discover -s tests -v
@@ -197,17 +197,28 @@ bash kafka.sh restart
 
 이 스크립트는 Kafka 설치, KRaft 저장소 초기화, topic 생성까지 수행하지 않습니다. `status`도 PID의 프로세스 존재 여부만 확인합니다. consumer 시작 메시지만으로 정상 처리를 판단하지 말고 구독 로그, 실제 DB 적재와 Redis·WebSocket 전달 결과를 함께 확인합니다.
 
-## 메시지 처리 시 알아둘 점
+## 메시지 처리 및 장애 복구
 
-현재 [공통 consumer](consumer/consumer_base.py)는 Kafka의 기본 자동 오프셋 커밋을 사용하며, DB 저장 완료와 오프셋 커밋을 묶지 않습니다. 실패한 메시지의 명시적 재시도·별도 실패 topic·중복 방지 처리는 구현되어 있지 않습니다. 처리 실패가 기록되더라도 다음 메시지로 진행할 수 있으며, 재처리 시 DB 중복 저장도 가능합니다.
+[공통 consumer](consumer/consumer_base.py)는 자동 오프셋 커밋을 끄고 메시지 처리에 성공한 후 동기적으로 커밋합니다. 처리 또는 커밋이 실패하면 최대 3회 시도하고, 실패 사이에 1초와 2초를 기다립니다. 끝까지 실패하면 해당 consumer가 종료되므로 오류를 해결한 후 기존 운영 스크립트로 다시 실행합니다. 잘못된 JSON, 필수 필드 누락 및 지원하지 않는 알림 종류는 원문 없이 경고를 남기고 커밋합니다.
 
-알림은 DB 커밋 후 수신자별 Redis pipeline에서 LPUSH, EXPIRE, PUBLISH를 실행합니다. 같은 payload를 재사용하고, 일부 수신자 발행이 실패하더라도 나머지 수신자의 발행은 계속 시도합니다. 실패 수와 오류 종류를 기록하며, 재발행 기능은 아직 없습니다. Redis 처리 중 실패하면 DB 알림만 남거나 일부 수신자에게만 전달될 수 있습니다.
+PostgreSQL의 `kafka_consumer_checkpoint` 테이블은 consumer group, topic, partition별 마지막 처리 오프셋을 기록합니다. 접근 기록 또는 알림 INSERT와 처리 위치 기록을 같은 트랜잭션에 저장하므로 같은 Kafka 메시지가 재전달되어도 DB에 중복 INSERT되지 않습니다. 알림의 경우 아직 Redis 발행을 완료하지 않은 수신자 목록도 같은 트랜잭션에 저장하고 완료 후 비웁니다. DB 연결 오류 시 rollback 및 재연결을 시도합니다.
 
-두 consumer는 DB 저장 실패 시 rollback하고 연결이 닫혔거나 rollback에 실패한 경우 다음 메시지에서 연결을 복구합니다. 실패한 메시지 자체를 다시 처리하는 기능은 아직 없습니다. 메시지별 정상 저장 로그는 `DEBUG`에서 확인할 수 있습니다. 기본 `INFO` 수준에서는 연결 상태와 오류 위주로 확인합니다.
+알림은 DB 커밋 후 수신자별 Redis Lua 스크립트에서 LPUSH, EXPIRE, PUBLISH와 중복 발행 확인을 처리합니다. 기존 알림 목록과 채널, payload 및 7일 TTL을 사용합니다. 일부 수신자 발행이 실패하더라도 나머지 수신자를 처리하고 전체 메시지를 재시도합니다. Redis에 동일 전달 식별자의 확인 키가 남아 있으면 이미 발행한 수신자에게 다시 발행하지 않습니다. 확인 키는 7일 후 만료되므로 Redis 데이터가 삭제되거나 7일 넘게 미완료된 메시지는 Redis 알림이 중복될 수 있습니다. 실시간 WebSocket 수신 확인까지 보장하는 구조는 아닙니다.
+
+중복 방지 기준은 같은 consumer group·topic·partition·offset입니다. Producer가 동일한 이벤트를 서로 다른 오프셋으로 발행하면 각각 처리합니다. 기존 consumer group과 topic을 유지하는 일반적인 재시작에는 별도 조치가 필요 없습니다. 미완료 알림을 재발행하려면 원본 Kafka 메시지가 보관되어 있어야 합니다. Kafka 보관 기간을 넘긴 장애, topic 삭제 후 재생성, consumer group 변경, 과거 오프셋으로 의도적으로 재처리하는 작업은 처리 위치 테이블과 함께 검토해야 합니다.
+
+메시지별 정상 저장 로그는 `DEBUG`에서 확인할 수 있습니다. 기본 `INFO` 수준에서는 연결 상태와 오류 위주로 확인합니다. PostgreSQL 연결 시도와 Redis 연결 및 응답에는 5초 timeout을 설정합니다.
 
 05번 패치 적용 후에는 consumer의 수신 메시지 본문을 기록하지 않으며, 알림 처리 로그에는 지원되는 알림 종류와 실패 시 예외 클래스만 기록합니다. 지원하지 않는 종류의 원문도 기록하지 않습니다. DB와 Redis에 저장하는 알림 payload 및 수신자 정보는 기존 알림 전달에 사용합니다.
 
-Kafka 05번 패치만 배포할 때는 환경 변수나 DB 스키마 변경 없이 기존 운영 경로에서 `bash consumer.sh restart`를 실행합니다. 접근 기록 저장과 다섯 가지 알림 종류의 DB 저장, Redis 목록 및 WebSocket 전달을 확인하고 새 로그에 회원 이메일이나 메시지 본문이 포함되지 않는지 점검합니다. 패치 이전 로그 파일에는 개인정보가 남아 있을 수 있으므로 기존 운영 보관 정책에 따라 별도로 관리합니다.
+### 재시도 및 중복 방지 배포 순서
+
+1. 기존 DB 접속 방법으로 [처리 위치 테이블 마이그레이션](sql/migrations/20261224_kafka_consumer_checkpoint.sql)을 실행합니다. 기존 테이블의 데이터를 수정하지 않으며 consumer DB 계정에는 새 테이블의 SELECT, INSERT, UPDATE 권한이 필요합니다.
+2. Redis 계정에서 기존 LPUSH, EXPIRE, PUBLISH 외에 EVAL, EXISTS, SET 명령과 `kafka:notification:delivered:*` 확인 키를 사용할 수 있는지 확인합니다. 기존 Redis standalone 구성에서 동작합니다.
+3. 새 코드를 배포하고 기존 `GROUP_ID` 및 topic 설정을 유지한 상태에서 `bash consumer.sh restart`를 실행합니다. 추가 환경 변수는 필요 없습니다.
+4. 접근 기록 저장과 다섯 가지 알림 종류의 DB 저장, Redis 목록 및 WebSocket 전달을 확인합니다. consumer가 종료되거나 Kafka lag가 늘면 오류를 확인하고 원인 해결 후 재시작합니다.
+
+롤백 시에는 이전 코드로 재시작할 수 있지만, 이전 코드가 아직 미완료인 오프셋을 자동 커밋하거나 중복 저장할 수 있으므로 먼저 미완료 수신자 상태를 확인해야 합니다. 기존 로그 및 이전 버전에서 이미 커밋된 오프셋은 이 마이그레이션에서 수정하지 않습니다.
 
 ## 개발 기록
 
