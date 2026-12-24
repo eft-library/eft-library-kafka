@@ -15,8 +15,8 @@ Airflow는 게임 데이터 수집·정기 갱신과 화면용 JSON 생성을, F
 ```mermaid
 flowchart LR
     Front[Next.js · React] -->|HTTP 요청| API[FastAPI]
-    API -->|접근 기록| LogTopic[Kafka · LOG_TOPIC]
-    API -->|사용자 알림 이벤트| NotiTopic[Kafka · NOTIFICATION_TOPIC]
+    API -->|접근 기록| LogTopic[Kafka · 접근 기록]
+    API -->|사용자 알림 이벤트| NotiTopic[Kafka · 사용자 알림]
     LogTopic --> LogConsumer[Log Consumer]
     NotiTopic --> NotiConsumer[Notification Consumer]
     LogConsumer -->|user_footprint| DB[(PostgreSQL)]
@@ -32,7 +32,7 @@ flowchart LR
 
 ## 접근 기록 처리
 
-백엔드 미들웨어가 요청 처리 후 HTTP 방식, 요청 경로, 기록 시각을 `LOG_TOPIC`으로 전송합니다. 차단된 요청이나 백엔드에서 제외한 경로는 기록되지 않으므로 전체 요청을 빠짐없이 보관하는 감사 로그는 아닙니다.
+백엔드 미들웨어가 요청 처리 후 HTTP 방식, 요청 경로, 기록 시각을 접근 기록 topic으로 전송합니다. 차단된 요청이나 백엔드에서 제외한 경로는 기록되지 않습니다.
 
 ```json
 {
@@ -54,7 +54,7 @@ flowchart LR
 
 ## 사용자 알림 처리
 
-[알림 consumer](main_notification_consumer.py)는 `NOTIFICATION_TOPIC`에서 받은 JSON의 `noti_type`으로 처리 함수를 선택합니다. 메시지 전체를 `user_notifications.payload`에 저장하며, 수신자는 DB 조회로 결정합니다.
+[알림 consumer](main_notification_consumer.py)는 알림 topic에서 받은 JSON의 `noti_type`으로 처리 함수를 선택합니다. 메시지 전체를 `user_notifications.payload`에 저장하며, 수신자는 DB 조회로 결정합니다.
 
 | `noti_type`             | 알림 대상                | 대상 조회에 필요한 메시지 필드 |
 | ----------------------- | ------------------------ | ------------------------------ |
@@ -106,52 +106,9 @@ source .venv/bin/activate
 python -m pip install confluent-kafka psycopg2-binary redis python-dotenv
 ```
 
-프로젝트 루트의 `.env`에 다음 설정을 준비합니다. 아래 값은 로컬 개발 예시입니다.
+DB, Kafka, Redis의 접속·인증 설정은 배포 환경에서 별도로 관리합니다. 백엔드와 동일한 플랫폼 DB 및 알림 Redis를 사용합니다.
 
-```dotenv
-DB_HOST=localhost
-DB_PORT=5432
-DB_NAME=platform_db
-DB_USER=your-db-user
-DB_PASSWORD=your-db-password
-
-BOOTSTRAP_SERVER=localhost:9092
-GROUP_ID=eft-library-consumers
-OFFSET_RESET_CONFIG=earliest
-LOG_TOPIC=access-log
-NOTIFICATION_TOPIC=user-notification
-
-REDIS_HOST=localhost
-REDIS_PORT=6379
-REDIS_DB=0
-LOG_DIR=./logs
-LOG_LEVEL=INFO
-```
-
-| 설정                                                      | 용도                                                               |
-| --------------------------------------------------------- | ------------------------------------------------------------------ |
-| `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` | PostgreSQL 접속 정보. 두 consumer가 같은 설정 사용                 |
-| `BOOTSTRAP_SERVER`                                        | Kafka broker 주소                                                  |
-| `GROUP_ID`                                                | 두 consumer에서 사용하는 consumer group ID                         |
-| `OFFSET_RESET_CONFIG`                                     | 유효한 커밋 오프셋이 없을 때의 시작 위치. 예: `earliest`, `latest` |
-| `LOG_TOPIC`, `NOTIFICATION_TOPIC`                         | 접근 기록·알림 topic 이름. 백엔드 producer와 일치해야 함           |
-| `REDIS_HOST`, `REDIS_PORT`, `REDIS_DB`                    | 알림을 전달할 Redis 접속 정보                                      |
-| `LOG_DIR`                                                 | 공통 로그 디렉토리. 기본값 `./logs`                                |
-| `LOG_LEVEL`                                               | 로그 수준. 기본값 `INFO`, 메시지별 성공 로그 확인 시 `DEBUG`        |
-
-이 프로젝트는 백엔드의 `V3_DB_NAME` 대신 **`DB_NAME`**을 읽습니다. 백엔드의 현재 플랫폼 DB를 가리키도록 설정하고, Redis도 백엔드의 개인 알림 연결과 같은 서버·DB를 사용해야 합니다. 여기서 `REDIS_HOST`는 호스트만 지정하고 포트는 `REDIS_PORT`로 분리합니다. `.env`의 실제 접속 정보는 커밋하지 않습니다.
-
-### Google 로그인 설정 (FastAPI)
-
-Google 토큰의 발급 대상 검증은 FastAPI 백엔드의 05번 패치에서 수행합니다. Kafka consumer는 백엔드가 발행한 이벤트를 처리하므로 Kafka의 `.env`에 `GOOGLE_CLIENT_IDS`를 추가할 필요가 없습니다.
-
-백엔드 05번 패치를 배포할 때 FastAPI의 `.env` 또는 서비스 환경에 프론트엔드 Google OAuth 클라이언트 ID(`NEXT_PUBLIC_GOOGLE_ID`, 프론트 11번 패치 이후에는 `GOOGLE_CLIENT_ID`)를 설정합니다. 허용할 클라이언트가 여러 개이면 쉼표로 구분합니다.
-
-```dotenv
-GOOGLE_CLIENT_IDS=your-web-client-id.apps.googleusercontent.com,your-dev-client-id.apps.googleusercontent.com
-```
-
-백엔드 05번 패치는 값을 비워 두면 경고를 남기고 발급 대상 검증을 생략합니다. 운영 및 기존 개발 환경에서 사용하는 클라이언트 ID를 확인한 뒤 설정하고 FastAPI를 재시작합니다. 일반 HTTP 인증, 위치 인증, 파티 인증에서 허용된 클라이언트의 로그인과 다른 클라이언트 토큰의 401 응답을 확인합니다.
+Google 토큰 검증은 FastAPI 백엔드에서 수행합니다. 배포 후 HTTP, 위치, 파티의 인증 동작을 확인합니다.
 
 DB 구조는 [백엔드의 platform_db.sql](https://github.com/eft-library/eft-library-back/blob/main/platform_db.sql)을 기준으로 준비합니다. 접근 기록에는 `user_footprint`, 알림에는 `user_notifications`와 수신자 조회용 `user_follows`, `community_posts`, `community_comments`, `user_info`가 필요합니다. 중복 방지 및 재처리를 위해 아래 마이그레이션도 적용해야 합니다. 이 저장소는 테이블을 자동 생성하지 않습니다.
 
@@ -184,7 +141,7 @@ bash consumer.sh stop
 bash consumer.sh restart
 ```
 
-`start`는 두 consumer를 백그라운드로 실행하고 `log.pid`, `notification.pid`를 생성합니다. 표준 출력·오류는 각각 `logs/log.log`, `logs/notification.log`에 기록합니다. 공통 로거는 `LOG_DIR/consumer.log`에 기록하며 자정마다 회전하고 백업 파일 30개를 유지합니다. 두 프로세스가 공통 파일을 사용하므로 운영 시 로그 회전과 파일 상태도 확인합니다.
+`start`는 두 consumer를 백그라운드로 실행하고 PID 파일을 생성합니다. 공통 로그는 자정마다 회전하고 백업 파일 30개를 유지합니다. 운영 시 로그 회전과 파일 상태를 확인합니다.
 
 [kafka.sh](kafka.sh)는 `/home/kafka/kafka_2.13-4.1.1/config/server.properties`로 broker를 KRaft 모드에서 실행합니다.
 
@@ -215,7 +172,7 @@ PostgreSQL의 `kafka_consumer_checkpoint` 테이블은 consumer group, topic, pa
 
 1. 기존 DB 접속 방법으로 [처리 위치 테이블 마이그레이션](sql/migrations/20261224_kafka_consumer_checkpoint.sql)을 실행합니다. 기존 테이블의 데이터를 수정하지 않으며 consumer DB 계정에는 새 테이블의 SELECT, INSERT, UPDATE 권한이 필요합니다.
 2. Redis 계정에서 기존 LPUSH, EXPIRE, PUBLISH 외에 EVAL, EXISTS, SET 명령과 `kafka:notification:delivered:*` 확인 키를 사용할 수 있는지 확인합니다. 기존 Redis standalone 구성에서 동작합니다.
-3. 새 코드를 배포하고 기존 `GROUP_ID` 및 topic 설정을 유지한 상태에서 `bash consumer.sh restart`를 실행합니다. 추가 환경 변수는 필요 없습니다.
+3. 새 코드를 배포하고 기존 consumer group 및 topic 설정을 유지한 상태에서 `bash consumer.sh restart`를 실행합니다.
 4. 접근 기록 저장과 다섯 가지 알림 종류의 DB 저장, Redis 목록 및 WebSocket 전달을 확인합니다. consumer가 종료되거나 Kafka lag가 늘면 오류를 확인하고 원인 해결 후 재시작합니다.
 
 롤백 시에는 이전 코드로 재시작할 수 있지만, 이전 코드가 아직 미완료인 오프셋을 자동 커밋하거나 중복 저장할 수 있으므로 먼저 미완료 수신자 상태를 확인해야 합니다. 기존 로그 및 이전 버전에서 이미 커밋된 오프셋은 이 마이그레이션에서 수정하지 않습니다.
