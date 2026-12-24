@@ -1,6 +1,11 @@
 import json
+from collections import Counter
 import redis
-from consumer.pg_client import get_pg_connection
+from consumer.pg_client import (
+    ensure_pg_connection,
+    get_pg_connection,
+    rollback_pg_connection,
+)
 from consumer.logger import logger
 import os
 from dotenv import load_dotenv
@@ -16,7 +21,7 @@ redis_client = redis.StrictRedis(
     db=int(os.getenv("REDIS_DB")),
     decode_responses=True,
 )
-logger.info("Redis 연결 성공")
+logger.info("Redis 클라이언트 초기화 완료")
 
 NOTIFICATION_HANDLERS = {
     "create_post": {
@@ -90,39 +95,47 @@ NOTIFICATION_HANDLERS = {
 }
 
 
-def save_notifications_and_push_to_redis(cur, query, params, data):
-    """
-    공통 함수: DB에 알림 저장 후 Redis에 push
-    """
-    cur.execute(query, params)
-    notified_users = [row[0] for row in cur.fetchall()]
-    pg_conn.commit()
-
+def push_notifications_to_redis(notified_users, payload, notification_type):
+    failures = Counter()
     for user_email in notified_users:
-        redis_key = f"notifications:{user_email}"
-        redis_client.lpush(redis_key, json.dumps(data))
-        redis_client.expire(redis_key, 60 * 60 * 24 * 7)  # TTL 7일
-        # WebSocket용 pub/sub push
-        redis_client.publish(f"notifications_channel:{user_email}", json.dumps(data))
-
-    return notified_users
+        try:
+            with redis_client.pipeline(transaction=True) as pipe:
+                redis_key = f"notifications:{user_email}"
+                pipe.lpush(redis_key, payload)
+                pipe.expire(redis_key, 60 * 60 * 24 * 7)
+                pipe.publish(f"notifications_channel:{user_email}", payload)
+                pipe.execute()
+        except redis.RedisError as e:
+            failures[type(e).__name__] += 1
+    if failures:
+        logger.error(
+            "알림 Redis 발행 실패: %s (%d/%d) %s",
+            notification_type, sum(failures.values()), len(notified_users), dict(failures),
+        )
+    else:
+        logger.debug("알림 처리 완료: %s (Redis Save)", notification_type)
 
 
 def process_notification_message(data):
     """
     알림 처리하기
     """
+    global pg_conn
     handler = NOTIFICATION_HANDLERS.get(data["noti_type"])
     if not handler:
-        logger.warning(f"지원하지 않는 알림 타입: {data['noti_type']}")
+        logger.warning("지원하지 않는 알림 타입")
         return
 
+    pg_conn = ensure_pg_connection(pg_conn)
     try:
         with pg_conn.cursor() as cur:
-            insert_query = handler["query"]
             params = handler["param_builder"](data)
-            save_notifications_and_push_to_redis(cur, insert_query, params, data)
-        logger.info(f"알림 처리 완료: {data} (Redis Save)")
+            cur.execute(handler["query"], params)
+            notified_users = [row[0] for row in cur.fetchall()]
+        pg_conn.commit()
     except Exception as e:
-        logger.error(f"알림 처리 실패: {e}")
-        pg_conn.rollback()
+        logger.error(f"알림 처리 실패: {data['noti_type']} {type(e).__name__}")
+        rollback_pg_connection(pg_conn)
+        return
+
+    push_notifications_to_redis(notified_users, params["payload"], data["noti_type"])

@@ -6,7 +6,7 @@ from consumer.config import LOG_DIR, LOG_FILE
 os.makedirs(LOG_DIR, exist_ok=True)
 
 logger = logging.getLogger("consumer")
-logger.setLevel(logging.INFO)
+logger.setLevel(os.getenv("LOG_LEVEL", "INFO").upper())
 logger.propagate = False  # root logger 전파 방지
 
 if not logger.handlers:

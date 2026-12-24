@@ -125,6 +125,7 @@ REDIS_HOST=localhost
 REDIS_PORT=6379
 REDIS_DB=0
 LOG_DIR=./logs
+LOG_LEVEL=INFO
 ```
 
 | 설정                                                      | 용도                                                               |
@@ -136,8 +137,21 @@ LOG_DIR=./logs
 | `LOG_TOPIC`, `NOTIFICATION_TOPIC`                         | 접근 기록·알림 topic 이름. 백엔드 producer와 일치해야 함           |
 | `REDIS_HOST`, `REDIS_PORT`, `REDIS_DB`                    | 알림을 전달할 Redis 접속 정보                                      |
 | `LOG_DIR`                                                 | 공통 로그 디렉토리. 기본값 `./logs`                                |
+| `LOG_LEVEL`                                               | 로그 수준. 기본값 `INFO`, 메시지별 성공 로그 확인 시 `DEBUG`        |
 
 이 프로젝트는 백엔드의 `V3_DB_NAME` 대신 **`DB_NAME`**을 읽습니다. 백엔드의 현재 플랫폼 DB를 가리키도록 설정하고, Redis도 백엔드의 개인 알림 연결과 같은 서버·DB를 사용해야 합니다. 여기서 `REDIS_HOST`는 호스트만 지정하고 포트는 `REDIS_PORT`로 분리합니다. `.env`의 실제 접속 정보는 커밋하지 않습니다.
+
+### Google 로그인 설정 (FastAPI)
+
+Google 토큰의 발급 대상 검증은 FastAPI 백엔드의 05번 패치에서 수행합니다. Kafka consumer는 백엔드가 발행한 이벤트를 처리하므로 Kafka의 `.env`에 `GOOGLE_CLIENT_IDS`를 추가할 필요가 없습니다.
+
+백엔드 05번 패치를 배포할 때 FastAPI의 `.env` 또는 서비스 환경에 프론트엔드 Google OAuth 클라이언트 ID(`NEXT_PUBLIC_GOOGLE_ID`, 프론트 11번 패치 이후에는 `GOOGLE_CLIENT_ID`)를 설정합니다. 허용할 클라이언트가 여러 개이면 쉼표로 구분합니다.
+
+```dotenv
+GOOGLE_CLIENT_IDS=your-web-client-id.apps.googleusercontent.com,your-dev-client-id.apps.googleusercontent.com
+```
+
+백엔드 05번 패치는 값을 비워 두면 경고를 남기고 발급 대상 검증을 생략합니다. 운영 및 기존 개발 환경에서 사용하는 클라이언트 ID를 확인한 뒤 설정하고 FastAPI를 재시작합니다. 일반 HTTP 인증, 위치 인증, 파티 인증에서 허용된 클라이언트의 로그인과 다른 클라이언트 토큰의 401 응답을 확인합니다.
 
 DB 구조는 [백엔드의 platform_db.sql](https://github.com/eft-library/eft-library-back/blob/main/platform_db.sql)을 기준으로 준비합니다. 접근 기록에는 `user_footprint`, 알림에는 `user_notifications`와 수신자 조회용 `user_follows`, `community_posts`, `community_comments`, `user_info`가 필요합니다. 이 저장소는 테이블을 자동 생성하지 않습니다.
 
@@ -152,6 +166,12 @@ python main_notification_consumer.py
 ```
 
 두 프로세스는 시작 시 PostgreSQL 연결을 생성합니다. 시작에 실패하면 DB 접속 설정과 스키마부터 확인합니다. `earliest` 설정도 이미 커밋된 오프셋을 처음으로 되돌리지는 않습니다.
+
+기존 Python 의존성을 설치한 환경에서 아래 명령으로 알림 전달과 DB 연결 복구 회귀 테스트를 실행할 수 있습니다. 테스트는 실제 DB, Redis, Kafka 연결을 열지 않습니다.
+
+```bash
+python -m unittest discover -s tests -v
+```
 
 ## 운영 실행과 확인
 
@@ -181,9 +201,13 @@ bash kafka.sh restart
 
 현재 [공통 consumer](consumer/consumer_base.py)는 Kafka의 기본 자동 오프셋 커밋을 사용하며, DB 저장 완료와 오프셋 커밋을 묶지 않습니다. 실패한 메시지의 명시적 재시도·별도 실패 topic·중복 방지 처리는 구현되어 있지 않습니다. 처리 실패가 기록되더라도 다음 메시지로 진행할 수 있으며, 재처리 시 DB 중복 저장도 가능합니다.
 
-알림은 DB 커밋 후 Redis에 발행합니다. Redis 처리 중 실패하면 DB 알림만 남거나 일부 수신자에게만 전달될 수 있고, 이후 `rollback`으로 이미 커밋한 알림을 취소할 수는 없습니다. 접근 기록 DB 오류에는 별도 rollback이 없어 후속 쿼리가 실패할 수 있으며, 두 consumer 모두 DB 연결 자동 재생성은 구현되어 있지 않습니다.
+알림은 DB 커밋 후 수신자별 Redis pipeline에서 LPUSH, EXPIRE, PUBLISH를 실행합니다. 같은 payload를 재사용하고, 일부 수신자 발행이 실패하더라도 나머지 수신자의 발행은 계속 시도합니다. 실패 수와 오류 종류를 기록하며, 재발행 기능은 아직 없습니다. Redis 처리 중 실패하면 DB 알림만 남거나 일부 수신자에게만 전달될 수 있습니다.
 
-로그에는 수신 메시지 전체와 알림 수신자 정보가 포함될 수 있습니다. 운영 로그를 공유할 때는 이메일 등 사용자 정보를 확인합니다.
+두 consumer는 DB 저장 실패 시 rollback하고 연결이 닫혔거나 rollback에 실패한 경우 다음 메시지에서 연결을 복구합니다. 실패한 메시지 자체를 다시 처리하는 기능은 아직 없습니다. 메시지별 정상 저장 로그는 `DEBUG`에서 확인할 수 있습니다. 기본 `INFO` 수준에서는 연결 상태와 오류 위주로 확인합니다.
+
+05번 패치 적용 후에는 consumer의 수신 메시지 본문을 기록하지 않으며, 알림 처리 로그에는 지원되는 알림 종류와 실패 시 예외 클래스만 기록합니다. 지원하지 않는 종류의 원문도 기록하지 않습니다. DB와 Redis에 저장하는 알림 payload 및 수신자 정보는 기존 알림 전달에 사용합니다.
+
+Kafka 05번 패치만 배포할 때는 환경 변수나 DB 스키마 변경 없이 기존 운영 경로에서 `bash consumer.sh restart`를 실행합니다. 접근 기록 저장과 다섯 가지 알림 종류의 DB 저장, Redis 목록 및 WebSocket 전달을 확인하고 새 로그에 회원 이메일이나 메시지 본문이 포함되지 않는지 점검합니다. 패치 이전 로그 파일에는 개인정보가 남아 있을 수 있으므로 기존 운영 보관 정책에 따라 별도로 관리합니다.
 
 ## 개발 기록
 

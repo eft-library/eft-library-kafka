@@ -31,14 +31,12 @@ def run_consumer(kafka_config, process_message_callback):
 
             try:
                 data = json.loads(msg.value().decode("utf-8"))
-                logger.info(f"Received message JSON: {data}")
-
                 process_message_callback(data)
 
             except json.JSONDecodeError as e:
-                logger.error(f"JSON 디코딩 실패: {e}")
+                logger.error(f"JSON 디코딩 실패: {type(e).__name__}")
             except Exception as e:
-                logger.error(f"메시지 처리 실패: {e}")
+                logger.error(f"메시지 처리 실패: {type(e).__name__}")
 
     except KeyboardInterrupt:
         logger.info("Consumer 종료됨")
